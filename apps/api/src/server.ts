@@ -5525,7 +5525,7 @@ function wrikeEvidenceCaptureErrorStatus(error: unknown) {
       ? 400
       : error instanceof WrikeSourceEvidenceError && error.code === "identity_conflict"
         ? 409
-        : error instanceof WrikeConnectionError && error.code === "attachment_validation_failed"
+        : error instanceof WrikeConnectionError && (error.code === "attachment_validation_failed" || error.code === "artwork_folder_url_invalid")
           ? 409
           : 502;
 }

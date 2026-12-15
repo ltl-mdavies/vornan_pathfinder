@@ -4613,6 +4613,7 @@ export function App({ authSession }: { authSession: PathfinderAuthSession | null
   const [operationsExceptionCustomer, setOperationsExceptionCustomer] = useState("");
   const [operationsProofOrder, setOperationsProofOrder] = useState<{ order: string; customer: string } | null>(null);
   const [operationsRefreshError, setOperationsRefreshError] = useState<string | null>(null);
+  const [intakeRefresh, setIntakeRefresh] = useState(0);
   const [activeCustomerView, setActiveCustomerView] = useState<CustomerView>("Overview");
   const [customerDetailsView, setCustomerDetailsView] = useState<"details" | "account">("details");
   const [sourceGrid, setSourceGrid] = useState<SourceGrid>({ columns: [], rows: [] });
@@ -7080,15 +7081,18 @@ export function App({ authSession }: { authSession: PathfinderAuthSession | null
       }
     };
     void refresh();
-    const intervalId = window.setInterval(() => void refresh(), 15_000);
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") void refresh();
+    const refreshVisible = () => {
+      if (disposed || document.visibilityState !== "visible") return;
+      // A failed jobs read must not stop intake checks.
+      if (activeGlobalView === "Dashboard") setIntakeRefresh(value => value + 1);
+      void refresh();
     };
-    document.addEventListener("visibilitychange", onVisibilityChange);
+    const intervalId = window.setInterval(refreshVisible, 15_000);
+    document.addEventListener("visibilitychange", refreshVisible);
     return () => {
       disposed = true;
       window.clearInterval(intervalId);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      document.removeEventListener("visibilitychange", refreshVisible);
     };
   }, [activeGlobalView, activeCustomerView, selectedCustomerId]);
 
@@ -17179,7 +17183,7 @@ export function App({ authSession }: { authSession: PathfinderAuthSession | null
         ) : null}
 
         {operationsWorkspaceEnabled && activeGlobalView === "Dashboard" ? <>
-          <OperationsDashboard jobs={operationsJobs} updated={jobsLastRefreshedAt} apiBaseUrl={apiBaseUrl}
+          <OperationsDashboard jobs={operationsJobs} updated={jobsLastRefreshedAt} apiBaseUrl={apiBaseUrl} intakeRefresh={intakeRefresh}
             jobsError={operationsRefreshError || (targetsAndJobsState === "error" ? "Job activity could not be loaded." : null)}
             onOpen={operationsOpenJob} onJobs={() => { setSelectedJobDetail(null); setActiveGlobalView("Jobs"); }}
             onProof={() => { setOperationsProofOrder(null); setActiveGlobalView("Proof"); }}

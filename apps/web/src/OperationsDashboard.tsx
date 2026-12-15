@@ -6,7 +6,8 @@ import { operationsDate, operationsMetrics, type OperationsJob, type OperationsP
 import { dashboardAttention, dashboardIssue, dashboardProofOrders, dashboardRecent, readDashboardProof } from "./dashboard-model";
 
 export interface OperationsHealth { title: string; status: string; detail: string; warning?: boolean }
-export function OperationsDashboard({ jobs, updated, health, onOpen, onJobs, onProof, onOpenProof, onRefresh, apiBaseUrl, initialProof, jobsError }: {
+export function OperationsDashboard({ jobs, updated, health, onOpen, onJobs, onProof, onOpenProof, onRefresh, apiBaseUrl, initialProof, jobsError, intakeRefresh = 0 }: {
+  intakeRefresh?: number;
   jobs: OperationsJob[]; updated: string | null; health: OperationsHealth[];
   onOpen: (id: string) => void; onJobs: () => void; onProof: () => void;
   onOpenProof: (order: string, customerId: string) => void; onRefresh: () => void;
@@ -48,7 +49,7 @@ export function OperationsDashboard({ jobs, updated, health, onOpen, onJobs, onP
       <article><h2>Confirmed today</h2><div><strong>{updated ? metrics.confirmedToday : "—"}</strong><span>Recorded Lift confirmations</span></div></article>
       <article><h2>Needs attention</h2><div><strong className={updated && attention.length ? "ops-warning" : ""}>{updated ? attention.length : "—"}</strong><span>Open job issues · All dates</span></div></article>
     </section>
-    <IntakeDiagnostics compact apiBaseUrl={apiBaseUrl} refreshKey={refresh} customerNames={Object.fromEntries(jobs.map(job => [job.customerId, job.customer]))} />
+    <IntakeDiagnostics compact apiBaseUrl={apiBaseUrl} refreshKey={`${intakeRefresh}:${refresh}`} customerNames={Object.fromEntries(jobs.map(job => [job.customerId, job.customer]))} />
     <div className="ops-dashboard-panels">
       <section className="ops-surface ops-dashboard-recent" aria-label="Recent orders">
         <header className="ops-section-heading"><h2>Recent orders</h2><button className="ops-link" onClick={onJobs}>View all jobs →</button></header>

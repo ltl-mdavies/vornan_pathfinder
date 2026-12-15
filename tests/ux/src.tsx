@@ -127,7 +127,13 @@ window.fetch = async (input, init) => {
     if (query.get("intakeDiagnostics") === "unavailable") return response({ error: "Synthetic diagnostic storage unavailable" }, 503);
     if (query.get("intakeDiagnostics") === "slow") await new Promise(resolve => setTimeout(resolve, 2500));
     if (query.get("intakeDiagnostics") === "malformed") return response({ items: [] });
-    const paginated = query.get("intakeDiagnostics") === "pages";
+    const scenario = query.get("intakeDiagnostics");
+    const cursor = Number(url.searchParams.get("cursor") ?? 0);
+    if (scenario === "partial" && cursor === 5 && query.has("failContinuation")) return response({}, 503);
+    if ((scenario === "artwork" && cursor < 2) || (scenario === "partial" && cursor < 5)) {
+      return response({ items: [], next_cursor: String(cursor + 1), checked_at: new Date().toISOString(), coverage: "recorded_preparation_observations" });
+    }
+    const paginated = scenario === "pages";
     const contracts = paginated ? (url.searchParams.has("cursor") ? ["QA-006"] : ["QA-001", "QA-002", "QA-003", "QA-004", "QA-005"]) : ["C317112", "C317113"];
     const items = query.has("intakeDiagnostics") ? contracts.map((contract, index) => ({
       customer_id: "284619", diagnostic_id: `synthetic-${index}`, import_method_id: "synthetic-method", task_id: `SYNTHETIC${index}`,
@@ -136,6 +142,11 @@ window.fetch = async (input, init) => {
       first_seen_at: "2026-10-28T20:00:00Z", last_seen_at: "2026-10-28T20:12:00Z", resolved_at: index === 1 && url.searchParams.get("state") === "all" ? "2026-10-28T20:30:00Z" : null,
       occurrences: 3, attachment: { kind: "reference_pdf", file_name: "Synthetic MetroByTMobile_Q4_T100_AmazonLocker_Proof.pdf", observed_bytes: 27673344, size_source: "content_length", limit_bytes: 25 * 1024 * 1024 }
     })).filter(row => !url.searchParams.get("customer") || row.customer_id === url.searchParams.get("customer")) : [];
+    if (scenario === "artwork" || scenario === "partial") {
+      return response({ items: items.slice(0, 1).map(item => ({ ...item, stage: "preparation", attachment: null,
+        reason_code: "artwork_folder_url_invalid", message: "The LTL Artwork Folder URL in Wrike is invalid. Replace the field value with a valid HTTPS link to the artwork folder." })),
+        next_cursor: null, checked_at: new Date().toISOString(), coverage: "recorded_preparation_observations" });
+    }
     return response({ items, next_cursor: paginated && !url.searchParams.has("cursor") ? "synthetic-page-2" : null, checked_at: new Date().toISOString(), coverage: "recorded_preparation_observations" });
   }
   const startupResponse = await startupReview.intercept(url.pathname, method);

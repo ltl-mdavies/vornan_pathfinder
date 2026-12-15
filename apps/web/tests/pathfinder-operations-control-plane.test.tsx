@@ -11,11 +11,17 @@ test("Lift target settings expose four-digit order date formats", () => {
   assert.match(source, /prepareLiftOrderDateFormat/);
 });
 
-test("Jobs refreshes only while a Jobs view and the browser tab are visible", () => {
+test("Jobs and dashboard intake share the visible 15s timer and return refresh", () => {
   assert.match(source, /const isJobViewVisible/);
   assert.match(source, /document\.visibilityState !== "visible"/);
-  assert.match(source, /window\.setInterval\(\(\) => void refresh\(\), 15_000\)/);
-  assert.match(source, /document\.addEventListener\("visibilitychange"/);
+  const pulse = source.slice(source.indexOf("const refreshVisible = () =>"), source.indexOf("const intervalId = window.setInterval(refreshVisible"));
+  assert.match(pulse, /if \(disposed \|\| document\.visibilityState !== "visible"\) return;/);
+  assert.match(pulse, /if \(activeGlobalView === "Dashboard"\) setIntakeRefresh\(value => value \+ 1\);/);
+  assert.match(pulse, /void refresh\(\);/);
+  assert.match(source, /window\.setInterval\(refreshVisible, 15_000\)/);
+  assert.match(source, /document\.addEventListener\("visibilitychange", refreshVisible\)/);
+  assert.match(source, /document\.removeEventListener\("visibilitychange", refreshVisible\)/);
+  assert.match(source, /<OperationsDashboard [^>]*intakeRefresh=\{intakeRefresh\}/);
   assert.match(source, /Auto-refreshing while visible/);
 });
 

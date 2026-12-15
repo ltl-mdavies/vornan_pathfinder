@@ -22,6 +22,7 @@ export function diagnosticKey(input: Pick<IntakeObservation, "customer_id" | "im
   return createHash("sha256").update(`${input.import_method_id}\0${input.task_id}`).digest("hex");
 }
 const reasons: Record<string, string> = {
+  artwork_folder_url_invalid: "The LTL Artwork Folder URL in Wrike is invalid. Replace the field value with a valid HTTPS link to the artwork folder.",
   attachment_validation_failed: "An order attachment did not pass validation. Review the order grid and reference PDF files.",
   attachment_download_failed: "An approved attachment could not be downloaded. Check its availability in Wrike.",
   attachment_metadata_failed: "Wrike attachment details could not be read. Check the task attachments.",
