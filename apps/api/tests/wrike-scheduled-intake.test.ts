@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { fetchQualifiedWrikeWorkbookSources, normalizeWrikeSourceConfig, WrikeConnectionError } from "@pathfinder/wrike-adapter";
+import { observeWrikePreparation } from "../src/wrike-preparation-observer.js";
+import { applyIntakeObservation, type IntakeDiagnostic } from "../src/intake-diagnostics.js";
 import {
   buildWrikeScheduledCandidatePreparationError,
   filterPreviouslyConfirmedWrikeScheduledCandidates,
@@ -355,6 +358,63 @@ test("scheduled intake keeps only sanitized preparation failure identities and r
     evidence_ids: ["evidence-safe"],
     job_ids: ["job-safe"]
   }]);
+});
+
+test("scheduled artwork field rejection reaches Intake checks without disclosing inputs or mislabeling attachments", async () => {
+  const identity = { customer_id: "284619", import_method_id: "method-A", task_id: "IEAPPROVEDTASK",
+    contract_number: "C123456", observed_at: "2026-12-15T12:00:00Z" };
+  const config = normalizeWrikeSourceConfig({
+    folder_id: "IEAPPROVEDFOLDER", approved_discovery_task_id: identity.task_id, trigger_status_id: "IEORDEREDSTATUS",
+    contract_number_custom_field_id: "IECONTRACT", artwork_folder_custom_field_id: "IEART", attachment_extensions: ["xlsx"]
+  });
+  for (const [value, status, expected] of [
+    ["private campaign", "IEORDEREDSTATUS", "artwork_folder_url_invalid"],
+    ["http://private.invalid/?token=secret", "IEORDEREDSTATUS", "artwork_folder_url_invalid"],
+    ["private campaign", "OTHER", "attachment_validation_failed"],
+    ["", "IEORDEREDSTATUS", "attachment_validation_failed"],
+    ["https://private.invalid/art", "IEORDEREDSTATUS", "attachment_validation_failed"]
+  ]) {
+    const observations: IntakeDiagnostic[] = [];
+    let downloadLookup = false;
+    const result = await runWrikeScheduledIntake({
+      config: { enabled: true, lift_submit_enabled: false, status_writeback_enabled: false,
+        customer_id: identity.customer_id, import_method_id: identity.import_method_id, max_candidates: 1 },
+      discover: async () => [{ ...identity, trigger_status_id: "IEORDEREDSTATUS" }],
+      prepare: async () => {
+        await observeWrikePreparation(identity, async () => {
+          await fetchQualifiedWrikeWorkbookSources({
+            client_id: "client", client_secret: "secret", refresh_token: "secret", host: "www.wrike.com"
+          }, config, { fetch_impl: async input => {
+            const url = new URL(String(input));
+            if (url.pathname.endsWith("/oauth2/token")) return Response.json({
+              access_token: "secret", refresh_token: "secret", expires_in: 3600, host: "app-us2.wrike.com"
+            });
+            if (url.pathname.endsWith("/attachments")) {
+              downloadLookup ||= url.searchParams.get("withUrls") === "true";
+              return Response.json({ data: [{ id: "IEATTACHMENT", name: "wrong.txt" }] });
+            }
+            assert.ok(url.pathname.endsWith("/tasks/IEAPPROVEDTASK"));
+            return Response.json({ data: [{ id: identity.task_id, accountId: "IEACCOUNT", parentIds: ["IEAPPROVEDFOLDER"],
+              superParentIds: [], customStatusId: status, attachmentCount: 1, title: "Placard Order",
+              customFields: [{ id: "IECONTRACT", value: identity.contract_number }, { id: "IEART", value }] }] });
+          } });
+          throw new Error("Unexpected success");
+        }, async input => {
+          assert.ok(input.error instanceof WrikeConnectionError);
+          observations.push(applyIntakeObservation(null, input)!);
+        });
+        throw new Error("Unexpected success");
+      }
+    });
+    assert.equal(result.results[0]?.failure_details[0]?.reason_code, expected);
+    assert.equal(observations[0]?.reason_code, expected);
+    assert.doesNotMatch(JSON.stringify({ result, observations }), /secret|private|https?:\/\//i);
+    if (expected === "artwork_folder_url_invalid") {
+      assert.match(observations[0].message, /LTL Artwork Folder URL.*HTTPS/);
+      assert.equal(observations[0].attachment, null);
+      assert.equal(downloadLookup, false);
+    } else assert.doesNotMatch(observations[0].message, /artwork folder/i);
+  }
 });
 
 test("scheduled intake prefers a bounded provider error code without retaining its message", async () => {

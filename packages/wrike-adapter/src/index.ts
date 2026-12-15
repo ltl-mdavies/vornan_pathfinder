@@ -97,6 +97,7 @@ export class WrikeConnectionError extends Error {
       | "attachment_metadata_failed"
       | "attachment_download_failed"
       | "attachment_validation_failed"
+      | "artwork_folder_url_invalid"
       | "trigger_status_mismatch"
       | "comment_write_failed"
       | "invalid_response",
@@ -2996,6 +2997,16 @@ export async function fetchQualifiedWrikeWorkbookSources(
     !qualification.account_id ||
     discovery.preview.checks.some((check) => check.status === "Blocked")
   ) {
+    // A failed routing guard also blocks the artwork check without evaluating
+    // the field. Only report an actual invalid value on a qualified task.
+    if (qualification.task_qualified && qualification.account_id &&
+        discovery.preview.observed.artwork_folder_status === "invalid") {
+      throw new WrikeConnectionError(
+        "artwork_folder_url_invalid",
+        "The LTL Artwork Folder URL field must contain a valid HTTPS link.",
+        rotatedCredentials
+      );
+    }
     throw new WrikeConnectionError(
       "attachment_validation_failed",
       "The approved Wrike task no longer passes the saved folder, status, and Contract Number guardrails.",
