@@ -181,6 +181,7 @@ import {
   selectScheduledUncertainAttempt,
   verifyScheduledUncertainProviderOrder
 } from "./wrike-scheduled-reconciliation.js";
+import { createWrikeTimeoutRecovery } from "./wrike-timeout-recovery.js";
 import {
   groupWrikeSourceOrders,
   selectWrikeSourceOrderAnchor,
@@ -834,6 +835,7 @@ async function fetchLiftOrderLookup(args: {
   orderNumber: string;
   customerId?: string | number | null;
   externalId?: string | null;
+  timeoutMs?: number;
 }) {
   const environment = routeEnvironmentForTarget(args.target, args.route);
   const lookupUrl = buildLiftOrderLookupUrl(args.route.order_lookup_url, args.orderNumber, {
@@ -857,7 +859,7 @@ async function fetchLiftOrderLookup(args: {
 
   const response = await fetch(lookupUrl, {
     headers,
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(args.timeoutMs ?? 15000)
   });
   const contentType = response.headers.get("content-type") ?? "";
   const body = contentType.includes("application/json") ? await response.json().catch(() => null) : await response.text();
@@ -6536,7 +6538,8 @@ function scheduledReconciliationVerification(
 
 async function reconcileScheduledWrikeUncertainJob(
   job: ProcessingJobPreview,
-  attempts: SubmitAttempt[]
+  attempts: SubmitAttempt[],
+  recover: ReturnType<typeof createWrikeTimeoutRecovery>
 ) {
   const customer = await findLiftCustomer(wrikeScheduledIntakeConfig.customer_id);
   const attempt = selectScheduledUncertainAttempt({ job, attempts });
@@ -6558,13 +6561,15 @@ async function reconcileScheduledWrikeUncertainJob(
   // and the Lift order. Never repeat the create-order POST after an uncertain
   // response; query AS360Orders by p3 and fail closed unless one exact order
   // passes the full customer, contract, type, and line-identity contract.
-  const lookup = await fetchLiftOrderLookup({
+  const lookup = await recover(attempt, timeoutMs => fetchLiftOrderLookup({
     target,
     route,
     orderNumber: "",
     customerId: job.submit_customer_id,
-    externalId: attempt.ext_id
-  });
+    externalId: attempt.ext_id,
+    timeoutMs
+  }));
+  if (!lookup) return { outcome: "reconciliation_needed" as const };
   if (!lookup.ok) {
     throw new ScheduledUncertainReconciliationError(
       "provider_lookup_failed",
@@ -6615,6 +6620,8 @@ async function reconcileScheduledWrikeUncertainJob(
     verification: scheduledReconciliationVerification(strict),
     source: "scheduled_uncertain_reconciliation",
     expected_uncertain_attempt: {
+      ...(attempt.response.error_translation?.category === "timeout"
+        ? { timeout_snapshot: { job_updated_at: job.updated_at, attempt } } : {}),
       attempt_id: attempt.attempt_id,
       idempotency_key: attempt.idempotency_key,
       request_fingerprint: attempt.request_fingerprint?.trim() || null
@@ -6626,10 +6633,17 @@ async function reconcileScheduledWrikeUncertainJob(
       "The scheduled job disappeared during reconciliation."
     );
   }
+  if (attempt.response.error_translation?.category === "timeout") {
+    console.log(JSON.stringify({
+      event: "wrike_lift_timeout_association",
+      result: associated.reused ? "reused" : "reconciled",
+      after_timeout_ms: Date.now() - Date.parse(attempt.updated_at)
+    }));
+  }
   return { outcome: associated.reused ? "replayed" as const : "reconciled" as const };
 }
 
-async function submitScheduledWrikeJobOnce(jobId: string) {
+async function submitScheduledWrikeJobOnce(jobId: string, recover: ReturnType<typeof createWrikeTimeoutRecovery>) {
   const customer = await findLiftCustomer(wrikeScheduledIntakeConfig.customer_id);
   let existingJob = await getJob(customer, jobId);
   if (!existingJob) throw new Error("WrikeScheduledSubmitJobMissing");
@@ -6654,7 +6668,7 @@ async function submitScheduledWrikeJobOnce(jobId: string) {
   const existingTransportAttempts = (await listSubmitAttemptsForJob(customer, existingJob.job_id))
     .filter((attempt) => !["Blocked", "Gate Locked"].includes(attempt.state));
   if (existingTransportAttempts.some((attempt) => attempt.state === "Submission Uncertain")) {
-    return reconcileScheduledWrikeUncertainJob(existingJob, existingTransportAttempts);
+    return reconcileScheduledWrikeUncertainJob(existingJob, existingTransportAttempts, recover);
   }
 
   const existingImportMethodId = existingJob.import_method_id;
@@ -6752,7 +6766,7 @@ async function submitScheduledWrikeJobOnce(jobId: string) {
       return { reused: true };
     }
     if (existingAttempt.state === "Submission Uncertain") {
-      return reconcileScheduledWrikeUncertainJob(existingJob, existingTransportAttempts);
+      return reconcileScheduledWrikeUncertainJob(existingJob, existingTransportAttempts, recover);
     }
     throw new Error("WrikeScheduledSubmitAlreadyAttempted");
   }
@@ -6855,7 +6869,7 @@ async function submitScheduledWrikeJobOnce(jobId: string) {
       return { reused: true };
     }
     if (reservation.attempt.state === "Submission Uncertain") {
-      return reconcileScheduledWrikeUncertainJob(existingJob, [reservation.attempt]);
+      return reconcileScheduledWrikeUncertainJob(job, [reservation.attempt], recover);
     }
     throw new Error("WrikeScheduledSubmitReservationExists");
   }
@@ -6865,19 +6879,16 @@ async function submitScheduledWrikeJobOnce(jobId: string) {
     mockScenario: liftMockScenario
   });
   const attemptState = classifySubmitAttemptState(transportResult);
-  await finalizeReservedSubmitAttempt(customer, {
+  const finalized = await finalizeReservedSubmitAttempt(customer, {
     ...reservation.attempt,
     state: attemptState,
     response: transportResult,
     updated_at: new Date().toISOString()
   });
   if (attemptState === "Submission Uncertain") {
-    return reconcileScheduledWrikeUncertainJob(existingJob, [{
-      ...reservation.attempt,
-      state: attemptState,
-      response: transportResult,
-      updated_at: new Date().toISOString()
-    }]);
+    const saved = await getJob(customer, jobId);
+    if (!saved) throw new Error("WrikeScheduledSubmitJobMissing");
+    return reconcileScheduledWrikeUncertainJob(saved, [finalized], recover);
   }
   if (attemptState !== "Submitted" || !transportResult.lift_order_id) {
     throw new Error("WrikeScheduledSubmitNeedsReconciliation");
@@ -7120,6 +7131,7 @@ export async function runConfiguredWrikeScheduledIntake(options: { remainingTime
     }
   }
 
+  const recover = createWrikeTimeoutRecovery({ remainingTimeMs: options.remainingTimeMs });
   const scheduledSubmit = wrikeScheduledIntakeConfig.lift_submit_enabled
     ? await runWrikeScheduledSubmits({
         candidates: Array.from(
@@ -7130,7 +7142,7 @@ export async function runConfiguredWrikeScheduledIntake(options: { remainingTime
         )
           .slice(0, wrikeScheduledIntakeConfig.max_candidates)
           .map((job_id) => ({ job_id })),
-        submit: ({ job_id }) => submitScheduledWrikeJobOnce(job_id)
+        submit: ({ job_id }) => submitScheduledWrikeJobOnce(job_id, recover)
       })
     : {
         eligible_count: 0,

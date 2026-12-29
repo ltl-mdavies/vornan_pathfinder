@@ -43,6 +43,7 @@ const job = {
   customer_id: customer.lift_customer_id,
   customer_name: customer.customer_name,
   output_route_id: "route-prod",
+  submit_integrity: { fingerprint: "request-fingerprint" },
   state: "Submitted",
   created_at: "2026-08-03T18:00:00.000Z",
   updated_at: "2026-08-03T18:00:00.000Z"
@@ -184,6 +185,33 @@ test("atomically preserves the exact uncertain attempt while associating its ver
   assert.equal(write?.ConditionExpression, "updated_at = :expected_updated_at");
   assert.equal(write?.Item?.target_order_number?.S, "A0227641");
   assert.equal(write?.Item?.data?.S?.includes("submit_b5d039"), true);
+});
+
+test("timeout recovery fences the completed attempt and refuses a superseded job", async () => {
+  const attempt = {
+    attempt_id: "submit-timeout", customer_id: job.customer_id, job_id: job.job_id,
+    output_route_id: job.output_route_id, request_fingerprint: "request-fingerprint",
+    idempotency_key: "key", state: "Submission Uncertain", response: { status: "error" }
+  } as import("../src/store.ts").SubmitAttempt;
+  const associate = (job_updated_at: string) => associateJobWithLiftOrder(customer, {
+    job_id: job.job_id, order_number: verification.order_number,
+    reason: "Scheduled recovery after timeout.", source: "scheduled_uncertain_reconciliation",
+    verification, expected_uncertain_attempt: {
+      attempt_id: attempt.attempt_id, idempotency_key: attempt.idempotency_key,
+      request_fingerprint: "request-fingerprint", timeout_snapshot: { job_updated_at, attempt }
+    }
+  });
+  await assert.rejects(associate("older"), LiftOrderAssociationConflictError);
+  assert.deepEqual(commands.map(c => c.constructor.name), ["GetItemCommand"]);
+  await associate(job.updated_at);
+  const tx = commands.at(-1) as TransactWriteItemsCommand;
+  const check = tx.input.TransactItems?.[0]?.ConditionCheck;
+  assert.match(check?.ConditionExpression ?? "", /transport_completed = :complete AND #data = :snapshot/);
+  assert.equal(check?.ExpressionAttributeValues?.[":complete"]?.BOOL, true);
+  assert.equal(check?.ExpressionAttributeValues?.[":snapshot"]?.S, JSON.stringify(attempt));
+  assert.equal(tx.input.TransactItems?.[1]?.Put?.ConditionExpression, "updated_at = :expected_updated_at");
+  rejectWrite = true;
+  await assert.rejects(associate(job.updated_at), LiftOrderAssociationConflictError);
 });
 
 test("exposes a reconciled association to later stages in the same scheduled read scope", async () => {

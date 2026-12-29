@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createWrikeTimeoutRecovery } from "../src/wrike-timeout-recovery.js";
 
 import {
   resolveScheduledUncertainProviderOrderNumber,
@@ -84,6 +85,97 @@ function providerOrder(contract = "C316981", lineCount = 11) {
     }]
   };
 }
+
+function cycle() {
+  let clock = Date.parse("2026-08-26T16:58:16.000Z");
+  let remaining = 275_000;
+  const logs: object[] = [];
+  const delays: number[] = [];
+  const timeout = {
+    created_at: new Date(clock - 15_018).toISOString(),
+    updated_at: new Date(clock).toISOString(),
+    response: {
+      status: "error" as const, message: "private provider text", received_at: new Date(clock).toISOString(),
+      error_translation: { category: "timeout" as const, operator_message: "", suggested_action: "", retryable: false, source_message: "" }
+    }
+  };
+  const readResult = (payload: unknown) => ({ ok: true, payload, fetched_at: new Date(clock).toISOString() });
+  const recover = createWrikeTimeoutRecovery({
+    now: () => clock, remainingTimeMs: () => remaining,
+    sleep: async ms => { delays.push(ms); clock += ms; remaining -= ms; },
+    log: record => logs.push(record)
+  });
+  return { recover, logs, delays, timeout, readResult, remaining: (ms: number) => { remaining = ms; } };
+}
+
+for (const count of [15, 58]) {
+  test(`scheduled timeout: delayed ${count}-line read still requires exact Ext_ID and all lines`, async () => {
+    const c = cycle();
+    const limits: number[] = [];
+    const lookup = await c.recover(c.timeout, async limit => {
+      limits.push(limit);
+      return c.readResult(limits.length < 4 ? { rowset: [] } : providerOrder("C316981", count));
+    });
+    assert.ok(lookup);
+    assert.deepEqual(limits, [15_000, 4000, 4000, 4000]);
+    assert.deepEqual(c.delays, [2000, 5000, 10000]);
+    assert.deepEqual(c.logs, [{ event: "wrike_lift_timeout_lookup", reads: 4, result: "verify",
+      attempt_ms: 15018, lookup_elapsed_ms: 17000 }]);
+    const order_number = resolveScheduledUncertainProviderOrderNumber({
+      external_id: attempt().ext_id, provider_payload: lookup.payload
+    });
+    const verify = () => verifyScheduledUncertainProviderOrder({
+      job: job("C316981", count), attempt: attempt(), order_number, provider_payload: lookup.payload,
+      provider_company_id: "91", expected_order_type: "High End Work", fetched_at: lookup.fetched_at
+    });
+    assert.equal(verify().line_count, count);
+    (lookup.payload as ReturnType<typeof providerOrder>).rowset[0]!.LINES.at(-1)!.QUANTITY++;
+    assert.throws(verify, { code: "line_identity_mismatch" });
+  });
+}
+
+test("no polling through mismatched, ambiguous, malformed or failed reads", async () => {
+  const duplicate = providerOrder();
+  duplicate.rowset.push(structuredClone(duplicate.rowset[0]!));
+  const c = cycle();
+  for (const payload of [duplicate, null, {}, [{ EXT_ID: "OTHER" }]]) {
+    const found = await c.recover(c.timeout, async () => c.readResult(payload));
+    assert.throws(() => resolveScheduledUncertainProviderOrderNumber({
+      external_id: attempt().ext_id, provider_payload: found?.payload
+    }), ScheduledUncertainReconciliationError);
+  }
+  await c.recover(c.timeout, async () => ({ ...c.readResult([]), ok: false }));
+  await assert.rejects(c.recover(c.timeout, async () => { throw new Error("private"); }));
+  assert.deepEqual(c.delays, []);
+  assert.doesNotMatch(JSON.stringify(c.logs), /private|OTHER|A0229496|PFMTAC/);
+});
+
+test("fresh reservation waits, interrupted or historical transports get one lookup, never a retry loop", async () => {
+  const c = cycle();
+  let reads = 0;
+  const read = async () => { reads++; return c.readResult([]); };
+  const reservation = { ...c.timeout, response: { ...c.timeout.response, status: "not_sent" as const, error_translation: null } };
+  const old = "2026-08-26T16:43:16.000Z";
+  assert.equal(await c.recover(reservation, read), null);
+  assert.equal(reads, 0);
+  await c.recover({ ...reservation, updated_at: old }, read);
+  await c.recover({ ...c.timeout, updated_at: old }, read);
+  await c.recover({ ...c.timeout, response: { ...c.timeout.response, error_translation: null } }, read);
+  assert.equal(reads, 3);
+  assert.deepEqual(c.delays, []);
+});
+
+test("cycle shares the extra budget and keeps Lambda headroom even after the first read", async () => {
+  const c = cycle();
+  const read = async () => c.readResult([]);
+  for (let i = 0; i < 3; i++) await c.recover(c.timeout, read);
+  assert.deepEqual(c.delays, [2000, 5000, 10000, 2000, 5000, 2000]);
+  c.remaining(91_000);
+  assert.equal(await c.recover(c.timeout, async () => assert.fail()), null);
+  const short = cycle();
+  await short.recover(short.timeout, async () => { short.remaining(92_500); return short.readResult([]); });
+  assert.deepEqual(short.delays, []);
+});
 
 test("selects only the one exact live uncertain attempt and never a second transport", () => {
   assert.equal(
