@@ -6229,6 +6229,7 @@ export async function associateJobWithLiftOrder(
     verification: LiftOrderAssociationVerification;
     source?: LiftOrderAssociationHistoryEntry["source"];
     expected_uncertain_attempt?: {
+      timeout_snapshot?: { job_updated_at: string; attempt: SubmitAttempt };
       attempt_id: string;
       idempotency_key: string;
       request_fingerprint: string | null;
@@ -6243,6 +6244,18 @@ export async function associateJobWithLiftOrder(
   const reason = args.reason.trim().replace(/\s+/g, " ");
   if (reason.length < 8 || reason.length > 500) {
     throw new LiftOrderAssociationConflictError("Enter an association reason between 8 and 500 characters.");
+  }
+
+  const snapshot = args.expected_uncertain_attempt?.timeout_snapshot;
+  function checkTimeoutSnapshot(job: ProcessingJobPreview) {
+    if (!snapshot) return;
+    const { attempt } = snapshot;
+    if (!snapshot.job_updated_at || job.updated_at !== snapshot.job_updated_at ||
+        job.state !== "Submitted" || job.job_id !== attempt.job_id ||
+        job.customer_id !== attempt.customer_id || job.output_route_id !== attempt.output_route_id ||
+        !attempt.request_fingerprint || job.submit_integrity?.fingerprint !== attempt.request_fingerprint) {
+      throw new LiftOrderAssociationConflictError("The submitted job changed during Lift reconciliation.");
+    }
   }
 
   const config = getPathfinderPersistenceRuntimeConfig();
@@ -6268,6 +6281,7 @@ export async function associateJobWithLiftOrder(
         "The job's Lift order association changed after verification. Refresh and verify the replacement again."
       );
     }
+    checkTimeoutSnapshot(job);
     const route = await getDynamoData<OutputRoute>(tables.output_routes, {
       customer_id: customer.lift_customer_id,
       output_route_id: job.output_route_id
@@ -6314,9 +6328,14 @@ export async function associateJobWithLiftOrder(
                   attempt_id: dynamoString(args.expected_uncertain_attempt.attempt_id)
                 },
                 ConditionExpression:
-                  "#state = :uncertain AND idempotency_key = :idempotency_key",
-                ExpressionAttributeNames: { "#state": "state" },
+                  "#state = :uncertain AND idempotency_key = :idempotency_key" +
+                  (snapshot ? " AND transport_completed = :complete AND #data = :snapshot" : ""),
+                ExpressionAttributeNames: { "#state": "state", ...(snapshot ? { "#data": "data" } : {}) },
                 ExpressionAttributeValues: {
+                  ...(snapshot ? {
+                    ":complete": { BOOL: true },
+                    ":snapshot": dynamoString(JSON.stringify(snapshot.attempt))
+                  } : {}),
                   ":uncertain": dynamoString("Submission Uncertain"),
                   ":idempotency_key": dynamoString(args.expected_uncertain_attempt.idempotency_key)
                 }
@@ -6360,6 +6379,7 @@ export async function associateJobWithLiftOrder(
         "The job's Lift order association changed after verification. Refresh and verify the replacement again."
       );
     }
+    checkTimeoutSnapshot(job);
     const workspace = normalizeWorkspace(store.workspaces[customer.lift_customer_id] ?? createWorkspace(customer));
     const route = workspace.output_routes.find((candidate) => candidate.output_route_id === job.output_route_id);
     const next = nextLiftOrderAssociatedJob({
@@ -6380,6 +6400,7 @@ export async function associateJobWithLiftOrder(
       );
       if (
         !attempt ||
+        (snapshot && JSON.stringify(attempt) !== JSON.stringify(snapshot.attempt)) ||
         attempt.state !== "Submission Uncertain" ||
         attempt.idempotency_key !== args.expected_uncertain_attempt.idempotency_key ||
         (attempt.request_fingerprint?.trim() || null) !==

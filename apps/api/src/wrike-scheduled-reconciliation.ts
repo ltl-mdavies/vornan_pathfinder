@@ -133,9 +133,9 @@ export class ScheduledUncertainReconciliationError extends Error {
   }
 }
 
-export function selectScheduledUncertainAttempt(args: {
+export function selectScheduledUncertainAttempt<T extends ScheduledUncertainReconciliationAttempt>(args: {
   job: ScheduledUncertainReconciliationJob;
-  attempts: ScheduledUncertainReconciliationAttempt[];
+  attempts: T[];
   expected_attempt_id?: string | null;
 }) {
   const taskId = args.job.source_evidence?.task_id?.trim() ?? "";
